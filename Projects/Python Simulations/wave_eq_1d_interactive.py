@@ -1,27 +1,30 @@
-import math
 import numpy as np
 import pygame
 
 # Interactive 1D wave equation: a string fixed at both ends.
 #   LEFT mouse  - grab the string near the cursor and pull it; release to pluck
-#   RIGHT mouse - "strike" the string (adds a velocity kick under the cursor)
-#   UP / DOWN   - raise / lower tension (wave speed)
+#   RIGHT click - "strike" the string (one velocity kick per click, toward the cursor)
+#   UP / DOWN   - hold to raise / lower tension (wave speed)
 #   D           - toggle damping on / off
 #   SPACE       - pause,  R - reset,  ESC - quit
 #
 # Discretized wave equation (same idea as the 2D water sim, one dimension down):
 #   y_next[i] = y[i] + (y[i] - y_prev[i]) * damping + c2 * (y[i-1] - 2*y[i] + y[i+1])
-# c2 = (c*dt/dx)^2 must stay <= 1 or the simulation blows up (CFL condition).
+# c2 = (c*dt/dx)^2 must stay below 1 or the simulation blows up (CFL condition).
+# With damping, the limit is a bit lower: c2 < (1 + damping) / 2.
 
 # configuration
 NUM_POINTS = 600                 # sim resolution along the string
 WIDTH_WINDOW, HEIGHT_WINDOW = 1000, 500
 MARGIN_X = 60                    # space for the end pegs
-SUBSTEPS = 4                     # sim steps per rendered frame
-C2_DEFAULT = 0.9                 # (wave speed)^2 in sim units, must be <= 1
-DAMPING_ON = 0.9995              # fraction of velocity kept each step
+SUBSTEPS = 8                     # sim steps per rendered frame (more steps = higher tension stays stable)
+TENSION_TO_C2 = 0.25             # c2 used in each sim step = tension * this
+TENSION_DEFAULT = 0.9
+TENSION_MIN, TENSION_MAX = 0.05, 3.8   # max gives c2 = 0.95, safely below the limit
+TENSION_RATE = 0.005             # tension change per frame while UP / DOWN is held
+DAMPING_ON = 0.9985              # fraction of velocity kept each step (lower = more damping)
 GRAB_RADIUS_PX = 40              # how close the cursor must be to grab
-STRIKE_STRENGTH = 0.02
+STRIKE_STRENGTH = 0.05           # peak velocity added per click
 STRIKE_RADIUS = 6                # in sim points
 
 # string state (height in [-1, 1], screen center = 0)
@@ -56,7 +59,7 @@ def step(yPrev, yCur, yNext, c2, damping, grabIdx=None, grabHeight=0.0):
 
 def velocityColor(v):
     # calm = pale blue, fast = hot orange
-    t = min(abs(v) * 40.0, 1.0)
+    t = min(abs(v) * 80.0, 1.0)
     return (int(120 + 135 * t), int(200 - 60 * t), int(255 - 200 * t))
 
 def main():
@@ -67,7 +70,7 @@ def main():
     clock = pygame.time.Clock()
     font = pygame.font.SysFont(None, 22)
 
-    c2 = C2_DEFAULT
+    tension = TENSION_DEFAULT
     dampingOn = True
     paused = False
     grabIdx = None
@@ -87,10 +90,6 @@ def main():
                     yPrev[:] = 0; yCur[:] = 0; yNext[:] = 0
                 elif event.key == pygame.K_d:
                     dampingOn = not dampingOn
-                elif event.key == pygame.K_UP:
-                    c2 = min(c2 + 0.05, 1.0)
-                elif event.key == pygame.K_DOWN:
-                    c2 = max(c2 - 0.05, 0.05)
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 mx, my = event.pos
                 i = toSimIndex(mx)
@@ -98,6 +97,24 @@ def main():
                     grabIdx = i
             elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                 grabIdx = None  # let go -> pluck!
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3 and not paused:
+                # strike = add velocity in a smooth bump under the cursor
+                mx, my = event.pos
+                i = toSimIndex(mx)
+                if 0 < i < NUM_POINTS - 1:  # ignore clicks on or beyond the pegs
+                    lo, hi = max(i - STRIKE_RADIUS, 1), min(i + STRIKE_RADIUS + 1, NUM_POINTS - 1)
+                    idx = np.arange(lo, hi)
+                    bump = 0.5 * (1 + np.cos(np.pi * (idx - i) / STRIKE_RADIUS))
+                    direction = 1.0 if my < toScreenY(yCur[i]) else -1.0
+                    yPrev[idx] -= direction * STRIKE_STRENGTH * bump  # velocity = yCur - yPrev
+
+        # tension changes smoothly while UP / DOWN is held
+        keys = pygame.key.get_pressed()
+        if keys[pygame.K_UP]:
+            tension = min(tension + TENSION_RATE, TENSION_MAX)
+        if keys[pygame.K_DOWN]:
+            tension = max(tension - TENSION_RATE, TENSION_MIN)
+        c2 = tension * TENSION_TO_C2
 
         mx, my = pygame.mouse.get_pos()
 
@@ -105,16 +122,6 @@ def main():
         if grabIdx is not None:
             grabIdx = int(np.clip(toSimIndex(mx), 1, NUM_POINTS - 2))
             grabHeight = float(np.clip(toSimHeight(my), -1.0, 1.0))
-
-        # right mouse: strike = add velocity in a smooth bump under the cursor
-        if pygame.mouse.get_pressed()[2]:
-            i = toSimIndex(mx)
-            lo, hi = max(i - STRIKE_RADIUS, 1), min(i + STRIKE_RADIUS + 1, NUM_POINTS - 1)
-            if lo < hi:
-                idx = np.arange(lo, hi)
-                bump = 0.5 * (1 + np.cos(np.pi * (idx - i) / STRIKE_RADIUS))
-                direction = 1.0 if my < toScreenY(yCur[i]) else -1.0
-                yPrev[idx] -= direction * STRIKE_STRENGTH * bump  # velocity = yCur - yPrev
 
         if not paused:
             damping = DAMPING_ON if dampingOn else 1.0
@@ -142,9 +149,9 @@ def main():
             if 0 < i < NUM_POINTS - 1 and abs(ys[i] - my) < GRAB_RADIUS_PX:
                 pygame.draw.circle(screen, (120, 130, 160), (int(xs_screen[i]), int(ys[i])), 7, 1)
 
-        info = (f"tension (c^2): {c2:.2f}   damping: {'on' if dampingOn else 'off'}"
-                f"{'   PAUSED' if paused else ''}   |   L-drag: pull   R: strike   "
-                f"UP/DOWN: tension   D: damping   SPACE: pause   R: reset")
+        info = (f"tension: {tension:.2f}   damping: {'on' if dampingOn else 'off'}"
+                f"{'   PAUSED' if paused else ''}   |   L-drag: pull   R-click: strike   "
+                f"UP/DOWN: tension   D: damping   SPACE: pause   R key: reset")
         screen.blit(font.render(info, True, (170, 175, 195)), (12, 10))
 
         pygame.display.flip()
